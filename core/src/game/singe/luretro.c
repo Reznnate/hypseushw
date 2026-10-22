@@ -72,12 +72,21 @@ int lua_mkdir(const char *path)
 {
     struct stat st = {0};
 
+#ifdef __LIBRETRO__
+    /* the frontend's file system, where needed */
+    if (lr_stat(path, &st) == -1) {
+        if (lr_mkdir(path) != 0 && errno != EEXIST) {
+            return -1;
+        }
+    }
+#else
     if (stat(path, &st) == -1) {
         /* EEXIST: a drive root ("C:") fails stat but exists */
         if (mkdir(path, 0755) != 0 && errno != EEXIST) {
             return -1;
         }
     }
+#endif
 
     return 0;
 }
@@ -266,7 +275,7 @@ static int lr_copy_file(const char *from, const char *to)
         if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
     fclose(in);
     if (fclose(out) != 0) ok = 0;
-    if (!ok) remove(to);
+    if (!ok) lr_remove(to);
     return ok;
 }
 
@@ -300,7 +309,7 @@ int lua_lr_fopen(const char *filename, const char *mode, FILE **pf,
     if (lua_chkdir(used) != 0) return 1;
     if (mode[0] == 'r') {
         struct stat st;
-        if (stat(used, &st) != 0) lr_copy_file(filename, used);
+        if (lr_stat(used, &st) != 0) lr_copy_file(filename, used);
     }
     *pf = fopen(used, mode);
     return 1;

@@ -35,7 +35,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <dirent.h>
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -62,6 +61,7 @@
 // the engine's hooks without its SDL renames, which this file implements
 #define LR_COMPAT_NO_RENAMES
 #include "lr_compat.h"
+#include "lr_vfs.h"
 
 #include "hypseus.h"
 #include "cpu/cpu.h"
@@ -256,18 +256,44 @@ extern "C" void lr_show_error(const char *msg)
     environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &m);
 }
 
+extern "C" bool lr_on_emu_stack(void)
+{
+    return g_in_emu && SDL_GetCurrentThreadID() == g_main_thread;
+}
+
+extern "C" void lr_vfs_log(const char *fmt, ...)
+{
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    lr_log(RETRO_LOG_WARN, "%s", msg);
+}
+
 static bool readable(const char *file)
 {
-    FILE *f = file ? fopen(file, "rb") : NULL;
+    FILE *f = file ? lr_fopen(file, "rb") : NULL;
     if (f) fclose(f);
     return f != NULL;
 }
 
+// A frontend path ("saf://...") is absolute as it is; a relative path is
+// joined onto the working directory, the virtual one (a batch game in a
+// frontend folder) or the process's.
 static std::string absolute(const std::string &p)
 {
+    if (lr_vfs_is_scheme(p.c_str())) return p;
     const bool abs = !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
     char buf[4096];
-    if (abs || !getcwd(buf, sizeof(buf))) return p;
+    if (abs || !lr_getcwd(buf, sizeof(buf))) return p;
+    if (lr_vfs_is_scheme(buf))
+    {
+        // "../vldp/x.m2v" from a batch file: folded for the frontend
+        char out[4096];
+        lr_vfs_resolve(p.c_str(), out, sizeof(out));
+        return out;
+    }
     return std::string(buf) + "/" + p;
 }
 
@@ -290,28 +316,43 @@ static const char *lr_path(const char *file, std::string &buf)
     return buf.c_str();
 }
 
+// A file that goes through the frontend's file system is handed to SDL as a
+// stream: SDL's own loaders only take paths the C library opens.
+static SDL_IOStream *lr_vfs_io(const std::string &p)
+{
+    return lr_vfs_routed(p.c_str()) ? lr_vfs_open_io(p.c_str(), "rb") : NULL;
+}
+
 extern "C" SDL_Surface *lr_LoadBMP(const char *file)
 {
     std::string p;
-    return lr_path(file, p) ? SDL_LoadBMP(p.c_str()) : NULL;
+    if (!lr_path(file, p)) return NULL;
+    if (SDL_IOStream *io = lr_vfs_io(p)) return SDL_LoadBMP_IO(io, true);
+    return SDL_LoadBMP(p.c_str());
 }
 
 extern "C" SDL_Surface *lr_LoadPNG(const char *file)
 {
     std::string p;
-    return lr_path(file, p) ? SDL_LoadPNG(p.c_str()) : NULL;
+    if (!lr_path(file, p)) return NULL;
+    if (SDL_IOStream *io = lr_vfs_io(p)) return SDL_LoadPNG_IO(io, true);
+    return SDL_LoadPNG(p.c_str());
 }
 
 extern "C" bool lr_LoadWAV(const char *path, SDL_AudioSpec *spec, Uint8 **buf, Uint32 *len)
 {
     std::string p;
-    return lr_path(path, p) ? SDL_LoadWAV(p.c_str(), spec, buf, len) : false;
+    if (!lr_path(path, p)) return false;
+    if (SDL_IOStream *io = lr_vfs_io(p)) return SDL_LoadWAV_IO(io, true, spec, buf, len);
+    return SDL_LoadWAV(p.c_str(), spec, buf, len);
 }
 
 extern "C" void *lr_LoadFile(const char *file, size_t *datasize)
 {
     std::string p;
-    return lr_path(file, p) ? SDL_LoadFile(p.c_str(), datasize) : NULL;
+    if (!lr_path(file, p)) return NULL;
+    if (SDL_IOStream *io = lr_vfs_io(p)) return SDL_LoadFile_IO(io, datasize, true);
+    return SDL_LoadFile(p.c_str(), datasize);
 }
 
 extern "C" SDL_IOStream *lr_IOFromFile(const char *file, const char *mode)
@@ -322,15 +363,24 @@ extern "C" SDL_IOStream *lr_IOFromFile(const char *file, const char *mode)
     if (mode && mode[0] != 'r')
     {
         if (!file) { SDL_SetError("No file name"); return NULL; }
-        return SDL_IOFromFile(absolute(file).c_str(), mode);
+        p = absolute(file);
+        if (lr_vfs_routed(p.c_str())) return lr_vfs_open_io(p.c_str(), mode);
+        return SDL_IOFromFile(p.c_str(), mode);
     }
-    return lr_path(file, p) ? SDL_IOFromFile(p.c_str(), mode) : NULL;
+    if (!lr_path(file, p)) return NULL;
+    if (lr_vfs_routed(p.c_str())) return lr_vfs_open_io(p.c_str(), mode);
+    return SDL_IOFromFile(p.c_str(), mode);
 }
 
 extern "C" SDL_Surface *lr_IMG_Load(const char *file)
 {
     std::string p;
-    SDL_Surface *s = lr_path(file, p) ? IMG_Load(p.c_str()) : NULL;
+    SDL_Surface *s = NULL;
+    if (lr_path(file, p))
+    {
+        SDL_IOStream *io = lr_vfs_io(p);
+        s = io ? IMG_Load_IO(io, true) : IMG_Load(p.c_str());
+    }
     if (!s) lr_log(RETRO_LOG_WARN, "Image %s: %s", file ? file : "(null)", SDL_GetError());
     return s;
 }
@@ -338,13 +388,20 @@ extern "C" SDL_Surface *lr_IMG_Load(const char *file)
 extern "C" IMG_Animation *lr_IMG_LoadAnimation(const char *file)
 {
     std::string p;
-    return lr_path(file, p) ? IMG_LoadAnimation(p.c_str()) : NULL;
+    if (!lr_path(file, p)) return NULL;
+    if (SDL_IOStream *io = lr_vfs_io(p)) return IMG_LoadAnimation_IO(io, true);
+    return IMG_LoadAnimation(p.c_str());
 }
 
 extern "C" TTF_Font *lr_TTF_OpenFont(const char *file, float ptsize)
 {
     std::string p;
-    TTF_Font *f = lr_path(file, p) ? TTF_OpenFont(p.c_str(), ptsize) : NULL;
+    TTF_Font *f = NULL;
+    if (lr_path(file, p))
+    {
+        SDL_IOStream *io = lr_vfs_io(p);
+        f = io ? TTF_OpenFontIO(io, true, ptsize) : TTF_OpenFont(p.c_str(), ptsize);
+    }
     if (!f) lr_log(RETRO_LOG_WARN, "Font %s, %.1f points: %s", file ? file : "(null)", ptsize, SDL_GetError());
     return f;
 }
@@ -456,36 +513,44 @@ static void emu_entry(void)
 static bool file_exists(const std::string &p)
 {
     struct stat st;
-    return stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFREG);
+    return lr_stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static bool dir_exists(const std::string &p)
 {
     struct stat st;
-    return stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFDIR);
+    return lr_stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-// mkdir -p (plain POSIX/CRT: SDL's filesystem layer may use JNI on Android)
+// mkdir -p (the frontend's file system or plain POSIX/CRT: SDL's filesystem
+// layer may use JNI on Android)
 static void make_dirs(const char *path)
 {
     std::string p = path;
-    for (size_t i = 1; i <= p.size(); ++i)
+    // a frontend path's "scheme://authority" is not a directory to create
+    size_t i = 1;
+    if (lr_vfs_is_scheme(path))
+    {
+        i = p.find('/', p.find("://") + 3);
+        if (i == std::string::npos) return;
+        ++i;
+    }
+    for (; i <= p.size(); ++i)
     {
         if (i != p.size() && p[i] != '/' && p[i] != '\\') continue;
         const std::string part = p.substr(0, i);
         if (part.empty() || (part.size() == 2 && part[1] == ':')) continue;
-#ifdef _WIN32
-        _mkdir(part.c_str());
-#else
-        mkdir(part.c_str(), 0775);
-#endif
+        lr_mkdir(part.c_str());
     }
 }
 
 static std::string dirname_of(const std::string &p)
 {
     size_t n = p.find_last_of("/\\");
-    return n == std::string::npos ? std::string(".") : p.substr(0, n);
+    if (n == std::string::npos) return ".";
+    // "scheme://authority" has no parent
+    if (lr_vfs_is_scheme(p.c_str()) && n < p.find("://") + 3) return p;
+    return p.substr(0, n);
 }
 
 static std::string basename_of(const std::string &p)
@@ -563,9 +628,9 @@ static void unpack_assets(const std::string &dir)
     {
         const std::string p = dir + "/" + a->path;
         struct stat st;
-        if (stat(p.c_str(), &st) == 0 && (size_t)st.st_size == a->size) continue;
+        if (lr_stat(p.c_str(), &st) == 0 && (size_t)st.st_size == a->size) continue;
 
-        FILE *f = fopen(p.c_str(), "wb");
+        FILE *f = lr_fopen(p.c_str(), "wb");
         if (!f) { lr_log(RETRO_LOG_WARN, "Could not write %s", p.c_str()); continue; }
         const bool ok = fwrite(a->data, 1, a->size, f) == a->size;
         if (fclose(f) != 0 || !ok) lr_log(RETRO_LOG_WARN, "Could not write %s", p.c_str());
@@ -575,7 +640,7 @@ static void unpack_assets(const std::string &dir)
 // Optional "<game>.commands" sidecar with extra engine arguments.
 static void append_commands_file(const std::string &path)
 {
-    FILE *f = fopen(path.c_str(), "rb");
+    FILE *f = lr_fopen(path.c_str(), "rb");
     if (!f) return;
 
     std::string text;
@@ -678,7 +743,7 @@ static std::vector<std::string> split_args(const std::string &line)
 
 static bool read_batch(const std::string &file, batch_game *b)
 {
-    FILE *f = fopen(file.c_str(), "rb");
+    FILE *f = lr_fopen(file.c_str(), "rb");
     if (!f) return false;
     std::string text;
     char buf[1024];
@@ -714,29 +779,30 @@ static bool read_batch(const std::string &file, batch_game *b)
 static bool find_batch(const std::string &root, const std::string &title, batch_game *b)
 {
     const std::string want = lower(title) + ".bat";
-    DIR *d = opendir(root.c_str());
+    lr_dir *d = lr_opendir(root.c_str());
     if (!d) return false;
     std::vector<std::string> dirs;
-    while (struct dirent *e = readdir(d))
+    bool is_dir;
+    while (const char *name = lr_readdir(d, &is_dir))
     {
-        const std::string n = e->d_name;
+        const std::string n = name;
         const std::string l = lower(n);
         // not the big data folders
         if (n == "." || n == ".." || l == "framefile" || l == "vldp" || l == "roms" || l == "ram")
             continue;
-        if (dir_exists(root + "/" + n)) dirs.push_back(n);
+        if (is_dir) dirs.push_back(n);
     }
-    closedir(d);
+    lr_closedir(d);
     std::sort(dirs.begin(), dirs.end());
 
     for (const auto &sub : dirs)
     {
-        DIR *s = opendir((root + "/" + sub).c_str());
+        lr_dir *s = lr_opendir((root + "/" + sub).c_str());
         if (!s) continue;
         std::string found;
-        while (struct dirent *e = readdir(s))
-            if (lower(e->d_name) == want) { found = e->d_name; break; }
-        closedir(s);
+        while (const char *name = lr_readdir(s, NULL))
+            if (lower(name) == want) { found = name; break; }
+        lr_closedir(s);
         if (!found.empty() && read_batch(root + "/" + sub + "/" + found, b)) return true;
     }
     return false;
@@ -778,7 +844,7 @@ static bool singe2_args(const batch_game &b, const std::string &title, const std
     std::string name;
     for (char c : title) name += isalnum((unsigned char)c) ? c : '_';
     const std::string framefile = cache + "/singe2-" + name + ".txt";
-    FILE *f = fopen(framefile.c_str(), "wb");
+    FILE *f = lr_fopen(framefile.c_str(), "wb");
     if (!f)
     {
         *err = "Could not write " + framefile;
@@ -827,10 +893,18 @@ static void filter_batch_args(std::vector<std::string> &args)
 // change of the process's working directory the core makes, for the length of
 // the game; the frontend works with absolute paths.  The engine's own requests
 // to change it are refused (change_dir() in lr_stubs.cpp).
+// A folder in the frontend's file system ("saf://...") cannot be the
+// process's working directory: it becomes the virtual one, which the file
+// functions in lr_vfs.cpp join relative paths onto.
 static std::string g_saved_cwd;
 
 static void enter_dir(const std::string &dir)
 {
+    if (lr_vfs_is_scheme(dir.c_str()))
+    {
+        lr_vfs_set_cwd(dir.c_str());
+        return;
+    }
     char buf[4096];
     if (g_saved_cwd.empty() && getcwd(buf, sizeof(buf))) g_saved_cwd = buf;
     if (chdir(dir.c_str()) != 0)
@@ -839,6 +913,7 @@ static void enter_dir(const std::string &dir)
 
 static void leave_dir(void)
 {
+    lr_vfs_set_cwd("");
     if (g_saved_cwd.empty()) return;
     if (chdir(g_saved_cwd.c_str()) != 0)
         lr_log(RETRO_LOG_WARN, "Could not change back to %s", g_saved_cwd.c_str());
@@ -879,6 +954,13 @@ static struct retro_core_option_v2_definition g_option_defs[] = {
      "setups the stick clicks also carry Coin or Start, and Test reboots most games into their "
      "diagnostics. Takes effect when a game is loaded.",
      NULL, "input", LR_ON_OFF, "disabled"},
+    {"daphne_frontend_fs", "Frontend File Access", NULL,
+     "Open every file through the frontend's file system, as its own file browser does. Paths only "
+     "the frontend can open (storage picked with Android's file picker, saf://...) always go through "
+     "it; this setting sends ordinary paths through it too. Off opens ordinary paths with the C "
+     "library directly. No effect on Windows, where ordinary paths always use the C runtime. "
+     "Takes effect when a game is loaded.",
+     NULL, "system", LR_ON_OFF, "enabled"},
     {NULL, NULL, NULL, NULL, NULL, NULL, {{NULL, NULL}}, NULL},
 };
 
@@ -1246,6 +1328,22 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
     if (cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging))
         log_cb = logging.log;
     g_frontend_thread = std::this_thread::get_id();
+
+    // The frontend's file system: version 3 brings directories and stat,
+    // which the search for framefiles and batch files needs.  Content the
+    // frontend alone can open (saf://... on Android) only works with it.
+    // RetroArch calls this again with a bare environment (one that answers
+    // nothing but the system info) while a game may be running: an interface
+    // already in hand stays, since the engine's threads are reading through
+    // it.
+    struct retro_vfs_interface_info vfs = {3, NULL};
+    if (cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, &vfs) && vfs.iface)
+    {
+        lr_vfs_init(vfs.iface, vfs.required_interface_version);
+        lr_log(RETRO_LOG_INFO, "Frontend file system interface v%u", vfs.required_interface_version);
+    }
+    else if (!lr_vfs_version())
+        lr_log(RETRO_LOG_INFO, "No frontend file system interface (v3): only ordinary paths open");
 }
 
 RETRO_API void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
@@ -1285,6 +1383,7 @@ RETRO_API void retro_init(void)
 RETRO_API void retro_deinit(void)
 {
     if (TTF_WasInit()) TTF_Quit();
+    lr_vfs_shutdown();
     lr_log_flush();
 }
 
@@ -1361,6 +1460,27 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
     g_error_mode = false;
     g_error_frames = 0;
     g_error_msg.clear();
+    // Every file through the frontend's file system (where the platform can
+    // wrap its handles), else only the paths that need it; before any file
+    // is touched
+    lr_vfs_set_route_all(option_enabled("daphne_frontend_fs", true));
+    if (lr_vfs_is_scheme(game->path))
+    {
+        std::string msg;
+        if (!lr_vfs_version())
+            msg = "The frontend offers no file system interface for " + std::string(game->path);
+#ifdef _WIN32
+        else // the C runtime cannot wrap the frontend's handles for the engine
+            msg = "Frontend paths are not supported on Windows: " + std::string(game->path);
+#endif
+        if (!msg.empty())
+        {
+            lr_log(RETRO_LOG_ERROR, "%s", msg.c_str());
+            lr_show_error(msg.c_str());
+            return enter_error_mode();
+        }
+    }
+
     // CPU Fallback: render and decode on the CPU, as the original Daphne
     const bool cpu_fallback = option_enabled("daphne_cpu_fallback", false);
 

@@ -20,6 +20,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <sys/stat.h>
 
 #include "lr_threads.h"
 
@@ -30,6 +32,50 @@ extern "C" {
 uint64_t lr_ticks(void);
 uint64_t lr_real_ticks(void);
 void lr_delay(uint32_t ms);
+
+/* The frontend's file system (lr_vfs.cpp, see lr_vfs.h): the C library's
+ * functions with their signatures, routed through the frontend's interface
+ * for the paths that need it.  fopen, fopen64 and freopen are taken over
+ * below; the others are called at their few sites. */
+FILE *lr_fopen(const char *path, const char *mode);
+FILE *lr_fopen64(const char *path, const char *mode);
+FILE *lr_freopen(const char *path, const char *mode, FILE *stream);
+
+#if !defined(_WIN32) && !defined(LR_COMPAT_NO_RENAMES)
+/* Every fopen/fopen64/freopen call in the file goes to the core's: these
+ * redeclarations (stdio.h is included above) bind the C library's names to
+ * the core's symbols.  Not macros, which <cstdio> undefines for these names.
+ * Not on Windows, where the C runtime cannot wrap a frontend handle in a
+ * FILE* (no fopencookie/funopen): there plain paths stay with the runtime,
+ * and a frontend-only path fails. */
+#if defined(__GLIBC__) && defined(__USE_FILE_OFFSET64)
+/* glibc has already bound fopen to fopen64 then, and would keep that */
+#error "lr_compat.h: build without _FILE_OFFSET_BITS=64 (fopen could not be taken over)"
+#endif
+FILE *fopen(const char *path, const char *mode) __asm__("lr_fopen");
+FILE *fopen64(const char *path, const char *mode) __asm__("lr_fopen64");
+FILE *freopen(const char *path, const char *mode, FILE *stream) __asm__("lr_freopen");
+#endif
+int lr_stat(const char *path, struct stat *st);
+int lr_mkdir(const char *path);   /* 0, or -1 with errno (EEXIST when it exists) */
+int lr_remove(const char *path);
+int lr_rename(const char *from, const char *to);
+int lr_chdir(const char *dir);
+char *lr_getcwd(char *buf, size_t size);
+/* Size of an open stream (a FILE* of either kind), -1 on error. */
+int64_t lr_fsize(FILE *f);
+typedef struct lr_dir lr_dir;
+lr_dir *lr_opendir(const char *path);
+/* The next entry's name, or NULL at the end; "." and ".." come first, as the
+ * C library lists them. */
+const char *lr_readdir(lr_dir *d, bool *is_dir);
+void lr_closedir(lr_dir *d);
+/* "scheme://...": a path only the frontend can open. */
+bool lr_vfs_is_scheme(const char *path);
+/* Whether 'path' goes through the frontend's interface. */
+bool lr_vfs_routed(const char *path);
+/* The virtual working directory (a frontend path), or "" for none. */
+const char *lr_vfs_get_cwd(void);
 
 /* File loaders that fail cleanly for missing files.  On Android, SDL looks
  * up any path it cannot open as an absolute file (relative paths, missing

@@ -1672,11 +1672,22 @@ static std::vector<m_srtT> LoadSRT(const std::string& filename, double fps)
         content = sep_srt_zip(filename);
     else
     {
+#ifdef __LIBRETRO__
+        // fopen: through the frontend's file system where needed
+        if (FILE *f = fopen(filename.c_str(), "rb"))
+        {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) content.append(buf, n);
+            fclose(f);
+        }
+#else
         std::ifstream file(filename, std::ios::binary);
 
         if (file)
             content.assign(std::istreambuf_iterator<char>(file),
                            std::istreambuf_iterator<char>());
+#endif
     }
 
     if (content.empty())

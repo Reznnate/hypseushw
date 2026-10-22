@@ -43,7 +43,9 @@ void homedir::set_lockhome(bool state) { m_lockhome = state; }
 // helper function
 void homedir::make_dir(const string &dir)
 {
-#ifdef WIN32
+#ifdef __LIBRETRO__
+    lr_mkdir(dir.c_str()); // the frontend's file system, where needed
+#elif defined(WIN32)
     CreateDirectory(dir.c_str(), NULL); // create directory if it does not
                                         // already exist
 #else

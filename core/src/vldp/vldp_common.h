@@ -51,7 +51,12 @@
 
 // how big all our character arrays will be
 // (needs to be able to accomodate huge paths)
+#ifdef __LIBRETRO__
+// a frontend path (saf://<encoded tree>/...) runs well past 320
+#define STRSIZE 1024
+#else
 #define STRSIZE 320
+#endif
 
 extern Uint32 g_req_frame;       // which frame to seek to
 extern Uint32 g_req_min_seek_ms; // minimum # of milliseconds that this seek can

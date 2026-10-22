@@ -30,12 +30,18 @@
 
 #include "../io/conout.h"
 
+#ifdef __LIBRETRO__
+#include "lr_vfs.h" // a file the frontend's file system opens (saf://...)
+#endif
+
 #ifdef __ANDROID__
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <media/NdkMediaCodec.h>
+#include <media/NdkMediaDataSource.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
 
@@ -95,10 +101,70 @@ double rate_from_step(int64_t step)
     return best;
 }
 
+#ifdef __LIBRETRO__
+// MediaExtractor reading a file through the frontend's file system (one the
+// C library cannot open, saf://...): a custom data source, which Android has
+// from API 28 (Android 9).  The core runs from API 24, so these are looked up
+// at run time; without them the FFmpeg backend takes the file.
+namespace vfs_source {
+
+struct api
+{
+    AMediaDataSource *(*create)(void);
+    void (*destroy)(AMediaDataSource *);
+    void (*set_userdata)(AMediaDataSource *, void *);
+    void (*set_read_at)(AMediaDataSource *, AMediaDataSourceReadAt);
+    void (*set_get_size)(AMediaDataSource *, AMediaDataSourceGetSize);
+    void (*set_close)(AMediaDataSource *, AMediaDataSourceClose);
+    media_status_t (*set_custom)(AMediaExtractor *, AMediaDataSource *);
+    bool ok;
+};
+
+const api &get()
+{
+    static const api a = [] {
+        api r = {};
+        void *lib = dlopen("libmediandk.so", RTLD_NOW);
+        if (lib)
+        {
+            r.create       = (decltype(r.create))dlsym(lib, "AMediaDataSource_new");
+            r.destroy      = (decltype(r.destroy))dlsym(lib, "AMediaDataSource_delete");
+            r.set_userdata = (decltype(r.set_userdata))dlsym(lib, "AMediaDataSource_setUserdata");
+            r.set_read_at  = (decltype(r.set_read_at))dlsym(lib, "AMediaDataSource_setReadAt");
+            r.set_get_size = (decltype(r.set_get_size))dlsym(lib, "AMediaDataSource_setGetSize");
+            r.set_close    = (decltype(r.set_close))dlsym(lib, "AMediaDataSource_setClose");
+            r.set_custom   = (decltype(r.set_custom))dlsym(lib, "AMediaExtractor_setDataSourceCustom");
+        }
+        r.ok = r.create && r.destroy && r.set_userdata && r.set_read_at && r.set_get_size && r.set_close &&
+               r.set_custom;
+        return r;
+    }();
+    return a;
+}
+
+// Called from the media framework's own threads: lr_vfs_read_at() is atomic.
+ssize_t read_at(void *u, off64_t offset, void *buffer, size_t size)
+{
+    if (size == 0) return 0;
+    const int64_t r = lr_vfs_read_at((lr_vfs_file *)u, offset, buffer, size);
+    return r <= 0 ? -1 : (ssize_t)r; // -1: the end of the stream (or an error)
+}
+
+ssize_t get_size(void *u) { return (ssize_t)lr_vfs_size((lr_vfs_file *)u); }
+
+void close_source(void *) {} // the track closes the handle itself
+
+} // namespace vfs_source
+#endif
+
 // A track of the file, with its extractor and decoder.
 struct track
 {
     int fd = -1;
+#ifdef __LIBRETRO__
+    lr_vfs_file *vf = nullptr;      // the frontend's handle, when the file is its
+    AMediaDataSource *ds = nullptr; // the extractor's view of it
+#endif
     AMediaExtractor *ex = nullptr;
     AMediaCodec *codec = nullptr;
     AMediaFormat *format = nullptr; // the track's format
@@ -116,14 +182,42 @@ struct track
     bool open(const char *file, const char *kind)
     {
         video = strcmp(kind, "video/") == 0;
-        fd = ::open(file, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) { LOGE << fmt("MP4: could not open %s", file); return false; }
-        struct stat st;
-        ex = fstat(fd, &st) == 0 ? AMediaExtractor_new() : nullptr;
-        if (!ex || AMediaExtractor_setDataSourceFd(ex, fd, 0, st.st_size) != AMEDIA_OK)
+#ifdef __LIBRETRO__
+        if (lr_vfs_routed(file))
         {
-            LOGE << fmt("MP4: %s is not a file MediaExtractor can read", file);
-            return false;
+            const vfs_source::api &api = vfs_source::get();
+            if (!api.ok)
+            {
+                LOGW << fmt("MP4: the hardware decoder needs Android 9 to read %s through the frontend", file);
+                return false;
+            }
+            vf = lr_vfs_open(file, "rb");
+            if (!vf) { LOGE << fmt("MP4: could not open %s", file); return false; }
+            ex = AMediaExtractor_new();
+            ds = api.create();
+            if (!ex || !ds) { LOGE << "MP4: out of memory"; return false; }
+            api.set_userdata(ds, vf);
+            api.set_read_at(ds, vfs_source::read_at);
+            api.set_get_size(ds, vfs_source::get_size);
+            api.set_close(ds, vfs_source::close_source);
+            if (api.set_custom(ex, ds) != AMEDIA_OK)
+            {
+                LOGE << fmt("MP4: %s is not a file MediaExtractor can read", file);
+                return false;
+            }
+        }
+        else
+#endif
+        {
+            fd = ::open(file, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) { LOGE << fmt("MP4: could not open %s", file); return false; }
+            struct stat st;
+            ex = fstat(fd, &st) == 0 ? AMediaExtractor_new() : nullptr;
+            if (!ex || AMediaExtractor_setDataSourceFd(ex, fd, 0, st.st_size) != AMEDIA_OK)
+            {
+                LOGE << fmt("MP4: %s is not a file MediaExtractor can read", file);
+                return false;
+            }
         }
         const size_t n = AMediaExtractor_getTrackCount(ex);
         for (size_t i = 0; i < n; ++i)
@@ -173,6 +267,11 @@ struct track
         if (format) AMediaFormat_delete(format);
         if (ex) AMediaExtractor_delete(ex);
         if (fd >= 0) ::close(fd);
+#ifdef __LIBRETRO__
+        // after the extractor, which reads from it
+        if (ds) vfs_source::get().destroy(ds);
+        if (vf) lr_vfs_close(vf);
+#endif
         *this = track();
     }
 
@@ -689,6 +788,26 @@ void init_logging()
     });
 }
 
+#ifdef __LIBRETRO__
+// FFmpeg reading through the frontend's file system (a file the C library
+// cannot open, saf://...).
+int vfs_read(void *opaque, uint8_t *buf, int size)
+{
+    const int64_t r = lr_vfs_read((lr_vfs_file *)opaque, buf, (uint64_t)size);
+    if (r < 0) return AVERROR(EIO);
+    if (r == 0) return AVERROR_EOF;
+    return (int)r;
+}
+
+int64_t vfs_seek(void *opaque, int64_t offset, int whence)
+{
+    lr_vfs_file *f = (lr_vfs_file *)opaque;
+    if (whence & AVSEEK_SIZE) return lr_vfs_size(f);
+    const int64_t r = lr_vfs_seek(f, offset, whence & ~AVSEEK_FORCE);
+    return r < 0 ? AVERROR(EIO) : r;
+}
+#endif
+
 // One track of the file, with its demuxer and decoder.
 struct track
 {
@@ -697,6 +816,10 @@ struct track
     AVPacket *pkt = nullptr;
     AVFrame *frame = nullptr;
     AVStream *st = nullptr;
+#ifdef __LIBRETRO__
+    lr_vfs_file *vf = nullptr;   // the frontend's handle, when the file is its
+    AVIOContext *avio = nullptr; // FFmpeg's view of it
+#endif
     bool video = false;
     bool eof = false;          // the decoder has been sent the end of the stream
     int64_t next_pts_us = 0;   // for a frame without a time of its own
@@ -705,6 +828,29 @@ struct track
     {
         init_logging();
         video = is_video;
+#ifdef __LIBRETRO__
+        if (lr_vfs_routed(file))
+        {
+            vf = lr_vfs_open(file, "rb");
+            if (!vf)
+            {
+                LOGE << fmt("MP4: could not open %s", file);
+                return false;
+            }
+            const int buf_size = 1 << 16;
+            unsigned char *buf = (unsigned char *)av_malloc(buf_size);
+            avio = buf ? avio_alloc_context(buf, buf_size, 0, vf, vfs_read, nullptr, vfs_seek) : nullptr;
+            if (!avio) av_free(buf);
+            ctx = avio ? avformat_alloc_context() : nullptr;
+            if (!ctx)
+            {
+                LOGE << "MP4: out of memory";
+                return false;
+            }
+            ctx->pb = avio;
+            ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+        }
+#endif
         int e = avformat_open_input(&ctx, file, nullptr, nullptr);
         if (e < 0)
         {
@@ -754,7 +900,15 @@ struct track
         av_frame_free(&frame);
         av_packet_free(&pkt);
         avcodec_free_context(&dec);
-        avformat_close_input(&ctx);
+        avformat_close_input(&ctx); // leaves a custom pb to its owner
+#ifdef __LIBRETRO__
+        if (avio)
+        {
+            av_freep(&avio->buffer);
+            avio_context_free(&avio);
+        }
+        if (vf) lr_vfs_close(vf);
+#endif
         *this = track();
     }
 
@@ -1020,7 +1174,19 @@ bool open(const char *file, frame_fn draw, abort_fn abort, stream_info *info)
     close();
     std::string decoder;
     s_vb = &choose_backend();
-    if (!s_vb->video_open(file, info, &s_start_us, &decoder)) return false;
+    if (!s_vb->video_open(file, info, &s_start_us, &decoder))
+    {
+#ifdef MP4_PLATFORM_BACKEND
+        // the platform's demuxer could not take the file (one the frontend's
+        // file system opens, on an Android before 9, for example): FFmpeg
+        if (s_vb == &k_ffmpeg) return false;
+        LOGW << fmt("VLDP: the platform decoder could not open %s; trying FFmpeg", base_name(file).c_str());
+        s_vb = &k_ffmpeg;
+        if (!s_vb->video_open(file, info, &s_start_us, &decoder)) return false;
+#else
+        return false;
+#endif
+    }
     s_draw = draw;
     s_abort = abort;
     s_fps = info->fpks / 1000.0;
@@ -1115,14 +1281,29 @@ void ring_put(const int16_t *lr, size_t frames)
 void audio_worker(std::string file)
 {
     int rate = 0, channels = 0;
-    const backend &b = choose_backend();
-    if (!b.audio_open(file.c_str(), &rate, &channels))
+    const backend *bp = &choose_backend();
+    if (!bp->audio_open(file.c_str(), &rate, &channels))
     {
-        // logged by audio_open(); read() hands out the end of the track
-        std::lock_guard<std::mutex> l(s_amutex);
-        s_afailed = s_aeos = true;
-        return;
+        bool ok = false;
+#ifdef MP4_PLATFORM_BACKEND
+        // as mp4::open(): FFmpeg when the platform's demuxer cannot take the file
+        if (bp != &k_ffmpeg)
+        {
+            bp = &k_ffmpeg;
+            LOGW << fmt("VLDP: the platform decoder could not open the audio of %s; trying FFmpeg",
+                        base_name(file.c_str()).c_str());
+            ok = bp->audio_open(file.c_str(), &rate, &channels);
+        }
+#endif
+        if (!ok)
+        {
+            // logged by audio_open(); read() hands out the end of the track
+            std::lock_guard<std::mutex> l(s_amutex);
+            s_afailed = s_aeos = true;
+            return;
+        }
     }
+    const backend &b = *bp;
     LOGI << fmt("VLDP: audio from %s", base_name(file.c_str()).c_str());
 
     std::vector<int16_t> out;

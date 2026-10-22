@@ -1371,7 +1371,12 @@ bool ldp_vldp::parse_framefile(const char *pszInBuf,
     // If sMpegPath is NOT an absolute path (doesn't begin with a unix '/' or
     // have the second char as a win32 ':') then we want to use the framefile's
     // path for convenience purposes (this should be win32 and unix compatible)
-    if ((sMpegPath[0] != '/') && (sMpegPath[0] != '\\') && (sMpegPath[1] != ':')) {
+    bool relative = (sMpegPath[0] != '/') && (sMpegPath[0] != '\\') && (sMpegPath[1] != ':');
+#ifdef __LIBRETRO__
+    // a frontend path ("saf://...", the core writes one for Singe 2) is absolute
+    if (lr_vfs_is_scheme(sMpegPath.c_str())) relative = false;
+#endif
+    if (relative) {
         string path = "";
 
         // try to isolate the path of the framefile

@@ -58,6 +58,7 @@ static int os_remove (lua_State *L) {
   char ram[REWRITE_MAXPATH];
   if (lua_lr_ramfile(filename, ram, sizeof(ram))) filename = ram;
   else return os_pushresult(L, 0, filename);
+  return os_pushresult(L, lr_remove(filename) == 0, filename);
 #endif
   return os_pushresult(L, remove(filename) == 0, filename);
 }
@@ -75,6 +76,7 @@ static int os_rename (lua_State *L) {
     toname = ramto;
   }
   else return os_pushresult(L, 0, fromname);
+  return os_pushresult(L, lr_rename(fromname, toname) == 0, fromname);
 #endif
   return os_pushresult(L, rename(fromname, toname) == 0, fromname);
 }

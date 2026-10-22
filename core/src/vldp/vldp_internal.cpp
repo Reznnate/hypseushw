@@ -919,8 +919,13 @@ void idle_handler_precache()
         FILE *F = fopen(req_file, "rb");
         if (F) {
             struct stat filestats;
+#ifdef __LIBRETRO__
+            // the stream may be the frontend's (no descriptor to fstat)
+            filestats.st_size = (off_t)lr_fsize(F);
+#else
             fstat(fileno(F), &filestats); // get stats for file to get file
                                           // length
+#endif
             s_sPreCacheEntries[s_uPreCacheIdxCount].uLength = filestats.st_size;
             s_sPreCacheEntries[s_uPreCacheIdxCount].uPos    = 0; // start at the
                                                                  // beginning
@@ -1712,7 +1717,11 @@ VLDP_BOOL ivldp_parse_mpeg_frame_offsets(char *datafilename, uint64_t mpeg_size)
                             "file is corrupt.";
             LOGE << "OR the user aborted the decoding process :)";
             result = VLDP_FALSE;
+#ifdef __LIBRETRO__
+            lr_remove(datafilename); // the cache may be in the frontend's file system
+#else
             remove(datafilename);
+#endif
         }
     } // end if we could create the file successfully
 
@@ -1836,9 +1845,15 @@ uint64_t io_length()
     uint64_t uResult = 0;
 
     if (g_mpeg_handle) {
+#ifdef __LIBRETRO__
+        // the stream may be the frontend's (no descriptor to fstat)
+        const int64_t size = lr_fsize(g_mpeg_handle);
+        uResult = size > 0 ? (uint64_t)size : 0;
+#else
         struct stat the_stat;
         fstat(fileno(g_mpeg_handle), &the_stat);
         uResult = the_stat.st_size;
+#endif
     } else if (s_bPreCacheEnabled) {
         uResult = s_sPreCacheEntries[s_uCurPreCacheIdx].uLength;
     }

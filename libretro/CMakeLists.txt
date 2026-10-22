@@ -224,6 +224,7 @@ add_custom_command(
 
 set(LR_SOURCES
     lr_core.cpp
+    lr_vfs.cpp
     lr_gl.cpp
     lr_vk.cpp
     lr_stubs.cpp

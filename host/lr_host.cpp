@@ -22,6 +22,12 @@
  *                       like a frontend running a Vulkan video driver
  *   --no-gl             refuse the core's request for an OpenGL context, like a
  *                       frontend running a Direct3D or Vulkan driver
+ *   --vfs-root DIR      offer the core a file system interface (VFS v3) that
+ *                       serves "saf://host/<path>" from DIR, as RetroArch serves
+ *                       Android's Storage Access Framework; load content, and
+ *                       pass --system/--save, as saf://host/... paths
+ *   --vfs-strict        (with --vfs-root) refuse ordinary paths in the VFS and
+ *                       report them: proves the core opens nothing beside it
  *
  * Cores that render with OpenGL get an OpenGL ES 3 context on Android (EGL
  * pbuffer in the adb-shell build) and OpenGL 3.2 core elsewhere.
@@ -94,6 +100,8 @@ static double g_fps = 60.0, g_rate = 44100.0;
 
 // OpenGL for cores that render with it
 static bool g_no_gl = false;
+static std::string g_vfs_root;          // --vfs-root
+static bool g_vfs_strict = false;       // --vfs-strict
 static retro_hw_render_callback *g_hw = nullptr;
 static lr_glapi hgl;
 static GLuint g_fbo = 0, g_fbo_tex = 0;
@@ -291,10 +299,190 @@ static void gl_present(SDL_Window *win, bool software, const char *shot)
     SDL_GL_SwapWindow(win);
 }
 
+// ---------------------------------------------------------------------------
+// A file system interface (VFS v3) for the core, as RetroArch offers one: the
+// "saf://host/<path>" scheme is served from --vfs-root, the way RetroArch on
+// Android serves a folder picked with the Storage Access Framework.  Ordinary
+// paths pass through to the C library, or are refused with --vfs-strict.
+// ---------------------------------------------------------------------------
+namespace hostvfs {
+
+static const char SCHEME[] = "saf://host";
+static long g_plain = 0, g_refused = 0;   // ordinary paths seen, refused
+
+// The local path for 'p', or "" when refused.
+static std::string local(const char *op, const char *p)
+{
+    if (!p) return "";
+    if (strncmp(p, SCHEME, sizeof(SCHEME) - 1) == 0 && (p[sizeof(SCHEME) - 1] == '/' || p[sizeof(SCHEME) - 1] == 0))
+        return g_vfs_root + (p + sizeof(SCHEME) - 1);
+    if (strstr(p, "://"))
+    {
+        hlog("vfs: %s: unknown scheme %s\n", op, p);
+        return "";
+    }
+    if (g_vfs_strict)
+    {
+        ++g_refused;
+        hlog("vfs: %s: refused ordinary path '%s'\n", op, p);
+        return "";
+    }
+    ++g_plain;
+    return p;
+}
+
+struct file { FILE *f; std::string path; };
+struct dir { std::filesystem::directory_iterator it, end; std::string name; bool is_dir = false; bool first = true; };
+
+static const char *get_path(retro_vfs_file_handle *h) { return ((file *)h)->path.c_str(); }
+
+static retro_vfs_file_handle *open(const char *path, unsigned mode, unsigned hints)
+{
+    (void)hints;
+    const std::string p = local("open", path);
+    if (p.empty()) return nullptr;
+    const char *m;
+    if (!(mode & RETRO_VFS_FILE_ACCESS_WRITE)) m = "rb";
+    else if (mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING) m = "r+b"; // keeps the content, must exist
+    else m = (mode & RETRO_VFS_FILE_ACCESS_READ) ? "w+b" : "wb";
+    std::error_code ec;
+    if (std::filesystem::is_directory(p, ec)) return nullptr; // a directory is not a file
+    FILE *f = fopen(p.c_str(), m);
+    if (!f) return nullptr;
+    return (retro_vfs_file_handle *)new file{f, path};
+}
+
+static int close(retro_vfs_file_handle *h)
+{
+    file *f = (file *)h;
+    const int r = fclose(f->f);
+    delete f;
+    return r == 0 ? 0 : -1;
+}
+
+static int64_t size(retro_vfs_file_handle *h)
+{
+    FILE *f = ((file *)h)->f;
+    const int64_t cur = ftello(f);
+    fseeko(f, 0, SEEK_END);
+    const int64_t n = ftello(f);
+    fseeko(f, cur, SEEK_SET);
+    return n;
+}
+
+static int64_t tell(retro_vfs_file_handle *h) { return ftello(((file *)h)->f); }
+
+static int64_t seek(retro_vfs_file_handle *h, int64_t offset, int pos)
+{
+    const int whence = pos == RETRO_VFS_SEEK_POSITION_START ? SEEK_SET
+                     : pos == RETRO_VFS_SEEK_POSITION_CURRENT ? SEEK_CUR : SEEK_END;
+    return fseeko(((file *)h)->f, offset, whence) == 0 ? 0 : -1; // 0, as RetroArch's
+}
+
+static int64_t read(retro_vfs_file_handle *h, void *s, uint64_t len)
+{
+    FILE *f = ((file *)h)->f;
+    const size_t n = fread(s, 1, len, f);
+    return n == 0 && ferror(f) ? -1 : (int64_t)n;
+}
+
+static int64_t write(retro_vfs_file_handle *h, const void *s, uint64_t len)
+{
+    const size_t n = fwrite(s, 1, len, ((file *)h)->f);
+    return n == len ? (int64_t)n : -1;
+}
+
+static int flush(retro_vfs_file_handle *h) { return fflush(((file *)h)->f) == 0 ? 0 : -1; }
+
+static int remove(const char *path)
+{
+    const std::string p = local("remove", path);
+    return !p.empty() && ::remove(p.c_str()) == 0 ? 0 : -1;
+}
+
+static int rename(const char *a, const char *b)
+{
+    const std::string pa = local("rename", a), pb = local("rename", b);
+    return !pa.empty() && !pb.empty() && ::rename(pa.c_str(), pb.c_str()) == 0 ? 0 : -1;
+}
+
+static int64_t truncate(retro_vfs_file_handle *h, int64_t length)
+{
+    (void)h; (void)length;
+    return -1;
+}
+
+static int stat(const char *path, int32_t *sz)
+{
+    const std::string p = local("stat", path);
+    if (p.empty()) return 0;
+    std::error_code ec;
+    const auto st = std::filesystem::status(p, ec);
+    if (ec || !std::filesystem::exists(st)) return 0;
+    if (std::filesystem::is_directory(st)) return RETRO_VFS_STAT_IS_VALID | RETRO_VFS_STAT_IS_DIRECTORY;
+    if (sz) *sz = (int32_t)std::filesystem::file_size(p, ec);
+    return RETRO_VFS_STAT_IS_VALID;
+}
+
+static int mkdir(const char *path)
+{
+    const std::string p = local("mkdir", path);
+    if (p.empty()) return -1;
+    std::error_code ec;
+    if (std::filesystem::is_directory(p, ec)) return -2;
+    return std::filesystem::create_directory(p, ec) && !ec ? 0 : -1;
+}
+
+static retro_vfs_dir_handle *opendir(const char *path, bool include_hidden)
+{
+    (void)include_hidden;
+    const std::string p = local("opendir", path);
+    if (p.empty()) return nullptr;
+    std::error_code ec;
+    dir *d = new dir{std::filesystem::directory_iterator(p, ec), std::filesystem::directory_iterator()};
+    if (ec) { delete d; return nullptr; }
+    return (retro_vfs_dir_handle *)d;
+}
+
+static bool readdir(retro_vfs_dir_handle *h)
+{
+    dir *d = (dir *)h;
+    if (!d->first) ++d->it;
+    d->first = false;
+    if (d->it == d->end) return false;
+    d->name = d->it->path().filename().string();
+    std::error_code ec;
+    d->is_dir = d->it->is_directory(ec);
+    return true;
+}
+
+static const char *dirent_get_name(retro_vfs_dir_handle *h) { return ((dir *)h)->name.c_str(); }
+static bool dirent_is_dir(retro_vfs_dir_handle *h) { return ((dir *)h)->is_dir; }
+static int closedir(retro_vfs_dir_handle *h) { delete (dir *)h; return 0; }
+
+static retro_vfs_interface iface = {
+    get_path, open, close, size, tell, seek, read, write, flush, remove, rename, // v1
+    truncate,                                                                  // v2
+    stat, mkdir, opendir, readdir, dirent_get_name, dirent_is_dir, closedir,   // v3
+    nullptr,                                                                   // v4
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,             // v5
+};
+
+} // namespace hostvfs
+
 static bool environment(unsigned cmd, void *data)
 {
     switch (cmd)
     {
+    case RETRO_ENVIRONMENT_GET_VFS_INTERFACE:
+    {
+        if (g_vfs_root.empty()) return false;
+        auto *info = (retro_vfs_interface_info *)data;
+        if (info->required_interface_version > 3) return false;
+        info->required_interface_version = 3;
+        info->iface = &hostvfs::iface;
+        return true;
+    }
     case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
         ((retro_log_callback *)data)->log = core_log;
         return true;
@@ -512,6 +700,8 @@ int main(int argc, char **argv)
         else if (a == "--dump-every") g_dump_every = atol(next().c_str());
         else if (a == "--no-gl") g_no_gl = true;
         else if (a == "--vulkan") g_vulkan = true;
+        else if (a == "--vfs-root") g_vfs_root = next();
+        else if (a == "--vfs-strict") g_vfs_strict = true;
         else if (a == "--opt")
         {
             std::string kv = next();
@@ -536,11 +726,17 @@ int main(int argc, char **argv)
     }
 
     // absolute, as RetroArch passes them: a core may change directory (Singe
-    // games run from their own folder)
-    for (std::string *d : {&g_system_dir, &g_save_dir, &g_dump_dir})
+    // games run from their own folder).  A VFS path (saf://host/...) is as it is.
+    for (std::string *d : {&g_system_dir, &g_save_dir, &g_dump_dir, &g_vfs_root})
     {
         std::error_code ec;
-        if (!d->empty()) *d = std::filesystem::absolute(*d, ec).generic_string();
+        if (!d->empty() && d->find("://") == std::string::npos)
+            *d = std::filesystem::absolute(*d, ec).generic_string();
+    }
+    if (g_vfs_strict && g_vfs_root.empty())
+    {
+        hlog("--vfs-strict needs --vfs-root\n");
+        return 2;
     }
 
 #ifdef LR_HOST_CLI
@@ -809,5 +1005,8 @@ int main(int argc, char **argv)
     core.retro_deinit();
     SDL_UnloadObject(core.lib);
     SDL_Quit();
-    return 0;
+    if (!g_vfs_root.empty())
+        hlog("vfs: ordinary paths through the interface: %ld passed, %ld refused\n", hostvfs::g_plain,
+             hostvfs::g_refused);
+    return hostvfs::g_refused ? 3 : 0;
 }

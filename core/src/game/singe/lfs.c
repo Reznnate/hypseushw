@@ -83,6 +83,8 @@ typedef struct dir_data {
 #ifdef _WIN32
 	intptr_t hFile;
 	char pattern[MAX_DIR_LENGTH + 1];
+#elif defined(__LIBRETRO__)
+	lr_dir *dir; /* the frontend's file system, where needed */
 #else
 	DIR *dir;
 #endif
@@ -105,8 +107,14 @@ typedef struct dir_data {
 #define lfs_setmode(L,file,m)   ((void)((void)file,m),  \
 		 luaL_error(L, LUA_QL("setmode") " not supported on this platform"), -1)
 #define STAT_STRUCT struct stat
+#ifdef __LIBRETRO__
+/* the frontend's file system, where needed (no links there) */
+#define STAT_FUNC lr_stat
+#define LSTAT_FUNC lr_stat
+#else
 #define STAT_FUNC stat
 #define LSTAT_FUNC lstat
+#endif
 #endif
 
 /*
@@ -126,7 +134,11 @@ static int lfs_change_dir (lua_State *L) {
             filepath[len] = '\0';
 	}
 
+#ifdef __LIBRETRO__
+	if (lr_chdir(filepath)) { /* a frontend folder becomes the virtual one */
+#else
 	if (chdir(filepath)) {
+#endif
 		lua_pushnil (L);
 		lua_pushfstring (L,"Unable to change working directory to '%s'\n%s\n",
 				filepath, chdir_error);
@@ -144,6 +156,17 @@ static int lfs_change_dir (lua_State *L) {
 */
 static int get_dir (lua_State *L) {
   if (get_zipath()) zip_noentry(L);
+#ifdef __LIBRETRO__
+  /* the virtual working directory (a frontend folder) when there is one */
+  char buf[4096];
+  if (lr_getcwd(buf, sizeof(buf)) == NULL) {
+    lua_pushnil(L);
+    lua_pushstring(L, getcwd_error);
+    return 2;
+  }
+  lua_pushstring(L, buf);
+  return 1;
+#else
   char *path;
   if ((path = getcwd(NULL, 0)) == NULL) {
     lua_pushnil(L);
@@ -155,6 +178,7 @@ static int get_dir (lua_State *L) {
     free(path);
     return 1;
   }
+#endif
 }
 
 /*
@@ -465,6 +489,19 @@ static int dir_iter (lua_State *L) {
 		}
 	}
 #else
+#ifdef __LIBRETRO__
+	/* the frontend's file system, where needed */
+	const char *name = lr_readdir (d->dir, NULL);
+	(void)entry;
+	if (name != NULL) {
+		lua_pushstring (L, name);
+		return 1;
+	} else {
+		lr_closedir (d->dir);
+		d->closed = 1;
+		return 0;
+	}
+#else
 	if ((entry = readdir (d->dir)) != NULL) {
 		lua_pushstring (L, entry->d_name);
 		return 1;
@@ -474,6 +511,7 @@ static int dir_iter (lua_State *L) {
 		d->closed = 1;
 		return 0;
 	}
+#endif
 #endif
 }
 
@@ -490,7 +528,11 @@ static int dir_close (lua_State *L) {
 	}
 #else
 	if (!d->closed && d->dir) {
+#ifdef __LIBRETRO__
+		lr_closedir (d->dir);
+#else
 		closedir (d->dir);
+#endif
 		d->closed = 1;
 	}
 #endif
@@ -532,7 +574,11 @@ static int dir_iter_factory (lua_State *L) {
 #else
 	luaL_getmetatable (L, DIR_METATABLE);
 	lua_setmetatable (L, -2);
+#ifdef __LIBRETRO__
+	d->dir = lr_opendir (dirpath); /* the frontend's file system, where needed */
+#else
 	d->dir = opendir (dirpath);
+#endif
 	if (d->dir == NULL)
 		luaL_error (L, "cannot open %s: %s", dirpath, strerror (errno));
 #endif

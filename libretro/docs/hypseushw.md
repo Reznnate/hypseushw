@@ -74,6 +74,8 @@ The Arcade (Daphne HypseusHW) core's library name is 'Daphne (HypseusHW)'
 
 The Arcade (Daphne HypseusHW) core saves/loads to/from these directories. It never writes into the games folder.
 
+All files go through the frontend's file system interface, so the games folder and the save directory can be locations only the frontend can open: on Android, a folder picked with the storage picker (`saf://...`, RetroArch 1.22 and newer) works on Android and Linux. On Windows the core needs ordinary paths.
+
 **Frontend's Save directory**
 
 | File                | Description |
@@ -142,6 +144,10 @@ Settings with (Restart) means that core has to be closed for the new setting to 
 - **Service and Test on L3/R3 (Restart)** [daphne_service_buttons] (**disabled**|enabled)
 
 	Map the operator's Service and Test switches to the stick clicks. Off by default: on many setups the stick clicks also carry Coin or Start, and Test reboots most games into their diagnostics.
+
+- **Frontend File Access (Restart)** [daphne_frontend_fs] (disabled|**enabled**)
+
+	Open every file through the frontend's file system, as its own file browser does. Paths only the frontend can open (storage picked with Android's file picker, `saf://...`) always go through it; this setting sends ordinary paths through it too. Off opens ordinary paths with the C library directly. No effect on Windows, where ordinary paths always use the C runtime.
 
 ## User 1 device types
 

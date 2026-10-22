@@ -44,6 +44,18 @@ Singe 2's own menu (`Menu.bat`) is not supported.
 Files a Singe game writes (settings, high scores) go to `<saves>/daphne/ram/` instead, and the game reads them back from there first.
 Zip-packed Singe games (`-zlua`) and Singe's music functions are not supported.
 
+### The frontend's file system (Android storage picker, network shares)
+
+Every file the engine opens goes through RetroArch's file system interface (the libretro VFS, version 3 or newer), the video included: the game data, the frame indexes, Singe scripts and their images, sounds and fonts, and what the core writes under the save directory.
+That is what lets the core play content RetroArch alone can open.
+On Android, a folder picked with the system file picker (the Storage Access Framework, RetroArch 1.22 and newer) reaches the core as `saf://<tree>/<path>`, which no C library call can open; such a path is handled like any other folder, so `roms/`, `framefile/`, `vldp/` and the batch files beside them are found as usual.
+RetroArch's SAF support covers what the core needs: opening files, listing folders, checking whether a file or folder exists, and creating folders.
+A batch game in such a folder runs with it as a virtual working directory, since the process cannot change into it; the relative paths in the batch file and the Singe script resolve against it.
+Writes (NVRAM, Singe saves, the frame index cache) go through the same interface, so a save directory picked the same way works too.
+
+Without the frontend's interface (an older frontend, or the test host without `--vfs-root`) the core opens ordinary paths with the C library, as before, and a `saf://` path fails with an error on the screen.
+On Windows the C runtime cannot wrap the frontend's handles, so ordinary paths always use the runtime there.
+
 ## Per-game settings
 
 Each game gets the settings of the stock RocketLauncher Daphne module: DIP switches, laserdisc seek timing and scoreboard style.
@@ -67,6 +79,7 @@ All of them override the preset.
 | Blank searches (`daphne_blank_searches`) | On | Blanks the video during laserdisc searches. |
 | Service and Test switches (`daphne_service_buttons`) | Off | Puts the operator's Service and Test switches on L3 and R3. Off by default, because a stick click can also carry Coin or Start, and Test reboots most games into their diagnostics. |
 | CPU Fallback (`daphne_cpu_fallback`) | Off | *Off* renders the video on the GPU (Vulkan or OpenGL (ES) 3) and decodes it with the hardware decoder where there is one. *On* does both on the CPU: libmpeg2 for MPEG-2 video and FFmpeg for Singe 2's MP4, the same on every platform. Takes effect when a game is next loaded. |
+| Frontend File Access (`daphne_frontend_fs`) | On | *On* opens every file through the frontend's file system interface (see below). *Off* opens ordinary paths with the C library directly; paths only the frontend can open (`saf://...`) go through the interface either way. No effect on Windows. Takes effect when a game is next loaded. |
 
 The GPU renderer uses the same API as the frontend's video driver, which it learns from RetroArch:
 
@@ -163,8 +176,9 @@ Other games the engine supports should work too.
 - No save states, rewind, run-ahead or netplay.
 - Singe's music functions (SDL_mixer) are not supported; sound effects and the laserdisc audio are.
 - Zip-packed Singe games (`-zlua`) and Singe 2's own menu (`Menu.bat`) are not supported.
-- Singe 2 MP4 video needs Android or Windows; other platforms have no decoder for it yet.
-- Content opened through an Android document URI (`content://`) cannot be played; the core needs a file path.
+- Singe 2 MP4 video decodes in hardware on Android and Windows; elsewhere, and with *CPU Fallback*, FFmpeg decodes it on the CPU.
+- A frontend path (`saf://...`) works on Android and Linux; on Windows the core cannot wrap the frontend's file handles for the engine, so there a game needs an ordinary path (RetroArch for Windows has no such paths anyway).
+- On a frontend path, Singe 2's MP4 video needs Android 9 or newer for the hardware decoder; older versions decode it with FFmpeg.
 
 ## Building
 

@@ -145,12 +145,13 @@ mpo_io *mpo_open(const char *filename, int flags)
         io->size = MPO_FTELL(io->handle);   // get position (total file size)
         MPO_FSEEK(io->handle, 0, SEEK_SET); // go to beginning
         io->eof = false;
-        if (fstat(fileno(io->handle), &teh_stats) == 0) {
+        io->time_last_modified = 0;
+        success                = true;
+        // A stream the libretro core opened through the frontend's file
+        // system has no descriptor (fileno() is -1): no modification time then.
+        if (fileno(io->handle) >= 0 && fstat(fileno(io->handle), &teh_stats) == 0) {
             io->time_last_modified = teh_stats.st_mtime;
-            success                = true;
         }
-        // else something went wrong (probably won't ever happen so we won't add
-        // error handling)
     }
 #endif
 
@@ -331,7 +332,9 @@ void mpo_close(mpo_io *io)
 bool mpo_mkdir(const char *dirname)
 {
     bool result = false;
-#ifdef WIN32
+#ifdef __LIBRETRO__
+    if (lr_mkdir(dirname) == 0) result = true; // the frontend's file system, where needed
+#elif defined(WIN32)
     if (CreateDirectory(dirname, NULL) != 0) result = true;
 #else
     // create directory with minimal permissions
